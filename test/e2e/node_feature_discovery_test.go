@@ -45,9 +45,9 @@ import (
 	nfdv1alpha1 "github.com/openshift/node-feature-discovery/api/nfd/v1alpha1"
 	"github.com/openshift/node-feature-discovery/pkg/utils"
 	"github.com/openshift/node-feature-discovery/source/custom"
-	"github.com/openshift/node-feature-discovery/test/e2e/utils/namespace"
 	testutils "github.com/openshift/node-feature-discovery/test/e2e/utils"
 	testds "github.com/openshift/node-feature-discovery/test/e2e/utils/daemonset"
+	"github.com/openshift/node-feature-discovery/test/e2e/utils/namespace"
 	testpod "github.com/openshift/node-feature-discovery/test/e2e/utils/pod"
 )
 
@@ -576,18 +576,16 @@ var _ = NFDDescribe(Label("nfd-master"), func() {
 				nodeFeatures, err = testutils.CreateOrUpdateNodeFeaturesFromFile(ctx, nfdClient, "nodefeature-2.yaml", extraNs.Name, targetNodeName)
 				Expect(err).NotTo(HaveOccurred())
 
-				By("Verifying node labels from NodeFeature object #2 are created")
-				expectedLabels[targetNodeName][nfdv1alpha1.FeatureLabelNs+"/e2e-nodefeature-test-1"] = "overridden-from-obj-2"
-				expectedLabels[targetNodeName][nfdv1alpha1.FeatureLabelNs+"/e2e-nodefeature-test-3"] = "obj-2"
-				eventuallyNonControlPlaneNodes(ctx, f.ClientSet).Should(MatchLabels(expectedLabels, nodes))
+				By("Verifying the NodeFeature outside the operand namespace is ignored")
+				Consistently(func(_ Gomega, ctx context.Context) ([]corev1.Node, error) {
+					return getNonControlPlaneNodes(ctx, f.ClientSet)
+				}).WithPolling(1 * time.Second).WithTimeout(10 * time.Second).WithContext(ctx).Should(MatchLabels(expectedLabels, nodes))
 
 				By("Deleting NodeFeature object from the extra namespace")
 				err = nfdClient.NfdV1alpha1().NodeFeatures(extraNs.Name).Delete(ctx, nodeFeatures[0], metav1.DeleteOptions{})
 				Expect(err).NotTo(HaveOccurred())
 
-				By("Verifying node labels from NodeFeature object were removed")
-				expectedLabels[targetNodeName][nfdv1alpha1.FeatureLabelNs+"/e2e-nodefeature-test-1"] = "obj-1"
-				delete(expectedLabels[targetNodeName], nfdv1alpha1.FeatureLabelNs+"/e2e-nodefeature-test-3")
+				By("Verifying node labels are unchanged")
 				eventuallyNonControlPlaneNodes(ctx, f.ClientSet).Should(MatchLabels(expectedLabels, nodes))
 			})
 

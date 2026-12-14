@@ -41,6 +41,11 @@ type nfdController struct {
 	ruleLister         nfdlisters.NodeFeatureRuleLister
 	featureGroupLister nfdlisters.NodeFeatureGroupLister
 
+	// namespace is the namespace NFD itself runs in. NodeFeature objects
+	// outside this namespace are ignored unless an explicit namespace
+	// selector is configured.
+	namespace string
+
 	stopChan chan struct{}
 
 	updateAllNodesChan             chan struct{}
@@ -57,6 +62,9 @@ type nfdApiControllerOptions struct {
 	K8sClient                    k8sclient.Interface
 	NodeFeatureNamespaceSelector *metav1.LabelSelector
 	ListSize                     int64
+	// Namespace is the namespace the master runs in. Only NodeFeatures in
+	// this namespace are trusted when NodeFeatureNamespaceSelector is unset.
+	Namespace string
 }
 
 func init() {
@@ -65,6 +73,7 @@ func init() {
 
 func newNfdController(config *restclient.Config, nfdApiControllerOptions nfdApiControllerOptions) (*nfdController, error) {
 	c := &nfdController{
+		namespace:                      nfdApiControllerOptions.Namespace,
 		stopChan:                       make(chan struct{}),
 		updateAllNodesChan:             make(chan struct{}, 1),
 		updateOneNodeChan:              make(chan string),
@@ -110,35 +119,34 @@ func newNfdController(config *restclient.Config, nfdApiControllerOptions nfdApiC
 	}
 
 	featureInformer := nfdinformersv1alpha1.New(informerFactory, "", tweakListOpts).NodeFeatures()
+	handleNodeFeature := func(obj interface{}) {
+		nfr, ok := obj.(*nfdv1alpha1.NodeFeature)
+		if !ok {
+			tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+			if !ok {
+				utilruntime.HandleError(fmt.Errorf("unexpected object type: %T", obj))
+				return
+			}
+			nfr, ok = tombstone.Obj.(*nfdv1alpha1.NodeFeature)
+			if !ok {
+				utilruntime.HandleError(fmt.Errorf("unexpected object type in tombstone: %T", tombstone.Obj))
+				return
+			}
+		}
+		klog.V(2).InfoS("NodeFeature event", "nodefeature", klog.KObj(nfr))
+		if !c.isNamespaceSelected(nfr.Namespace) {
+			klog.V(2).InfoS("NodeFeature namespace is not selected, skipping", "nodefeature", klog.KObj(nfr))
+			return
+		}
+		c.updateOneNode("NodeFeature", nfr)
+		if !nfdApiControllerOptions.DisableNodeFeatureGroup {
+			c.updateAllNodeFeatureGroups()
+		}
+	}
 	if _, err := featureInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			nfr := obj.(*nfdv1alpha1.NodeFeature)
-			klog.V(2).InfoS("NodeFeature added", "nodefeature", klog.KObj(nfr))
-			if c.isNamespaceSelected(nfr.Namespace) {
-				c.updateOneNode("NodeFeature", nfr)
-			} else {
-				klog.V(2).InfoS("NodeFeature namespace is not selected, skipping", "nodefeature", klog.KObj(nfr))
-			}
-			if !nfdApiControllerOptions.DisableNodeFeatureGroup {
-				c.updateAllNodeFeatureGroups()
-			}
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			nfr := newObj.(*nfdv1alpha1.NodeFeature)
-			klog.V(2).InfoS("NodeFeature updated", "nodefeature", klog.KObj(nfr))
-			c.updateOneNode("NodeFeature", nfr)
-			if !nfdApiControllerOptions.DisableNodeFeatureGroup {
-				c.updateAllNodeFeatureGroups()
-			}
-		},
-		DeleteFunc: func(obj interface{}) {
-			nfr := obj.(*nfdv1alpha1.NodeFeature)
-			klog.V(2).InfoS("NodeFeature deleted", "nodefeature", klog.KObj(nfr))
-			c.updateOneNode("NodeFeature", nfr)
-			if !nfdApiControllerOptions.DisableNodeFeatureGroup {
-				c.updateAllNodeFeatureGroups()
-			}
-		},
+		AddFunc:    handleNodeFeature,
+		UpdateFunc: func(_, newObj interface{}) { handleNodeFeature(newObj) },
+		DeleteFunc: handleNodeFeature,
 	}); err != nil {
 		return nil, err
 	}
@@ -233,10 +241,11 @@ func (c *nfdController) updateOneNode(typ string, obj metav1.Object) {
 }
 
 func (c *nfdController) isNamespaceSelected(namespace string) bool {
-	// this means that the user didn't specify any namespace selector
-	// which means that we allow all namespaces
+	// No selector means trust only the namespace NFD itself runs in.
+	// A NodeFeature created in some other namespace must not be merged
+	// into node labels.
 	if c.namespaceLister == nil {
-		return true
+		return namespace == c.namespace && c.namespace != ""
 	}
 
 	namespaces, err := c.namespaceLister.list()

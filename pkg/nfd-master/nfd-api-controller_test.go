@@ -25,8 +25,11 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	fakeclient "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
+	nfdlisters "github.com/openshift/node-feature-discovery/api/generated/listers/nfd/v1alpha1"
 	nfdv1alpha1 "github.com/openshift/node-feature-discovery/api/nfd/v1alpha1"
+	"github.com/openshift/node-feature-discovery/pkg/features"
 )
 
 func TestGetNodeNameForObj(t *testing.T) {
@@ -71,7 +74,7 @@ func TestIsNamespaceSelected(t *testing.T) {
 		return true, watch, nil
 	})
 
-	c := &nfdController{}
+	c := &nfdController{namespace: "openshift-nfd"}
 
 	testcases := []struct {
 		name                         string
@@ -79,6 +82,18 @@ func TestIsNamespaceSelected(t *testing.T) {
 		nodeFeatureNamespaceSelector *metav1.LabelSelector
 		expectedResult               bool
 	}{
+		{
+			name:                         "no selector trusts only the operand namespace",
+			objectNamespace:              "openshift-nfd",
+			nodeFeatureNamespaceSelector: nil,
+			expectedResult:               true,
+		},
+		{
+			name:                         "no selector ignores a user namespace",
+			objectNamespace:              "user-namespace",
+			nodeFeatureNamespaceSelector: nil,
+			expectedResult:               false,
+		},
 		{
 			name:            "namespace not selected",
 			objectNamespace: "random",
@@ -104,11 +119,87 @@ func TestIsNamespaceSelected(t *testing.T) {
 	}
 
 	for _, tc := range testcases {
-		labelMap, _ := metav1.LabelSelectorAsSelector(tc.nodeFeatureNamespaceSelector)
-		lister, err := newNamespaceLister(fakeCli, labelMap)
-		assert.Nil(t, err)
-		c.namespaceLister = lister
-		res := c.isNamespaceSelected(tc.objectNamespace)
-		assert.Equal(t, res, tc.expectedResult)
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.nodeFeatureNamespaceSelector == nil {
+				c.namespaceLister = nil
+			} else {
+				labelMap, err := metav1.LabelSelectorAsSelector(tc.nodeFeatureNamespaceSelector)
+				assert.Nil(t, err)
+				lister, err := newNamespaceLister(fakeCli, labelMap)
+				assert.Nil(t, err)
+				t.Cleanup(lister.stop)
+				c.namespaceLister = lister
+			}
+			res := c.isNamespaceSelected(tc.objectNamespace)
+			assert.Equal(t, tc.expectedResult, res)
+		})
+	}
+}
+
+func TestGetAndMergeNodeFeaturesIgnoresOtherNamespaces(t *testing.T) {
+	const (
+		nfdNamespace  = "openshift-nfd"
+		userNamespace = "user-namespace"
+		nodeName      = "worker-1"
+	)
+
+	workerObject := nodeFeature(nfdNamespace, nodeName, nodeName, map[string]string{"trusted": "from-worker"}, "system.name", "nodename", "worker-1")
+	userObject := nodeFeature(userNamespace, "injected", nodeName, map[string]string{"injected": "from-user"}, "kernel.config", "FAKE", "y")
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	if err := indexer.Add(workerObject); err != nil {
+		t.Fatal(err)
+	}
+	if err := indexer.Add(userObject); err != nil {
+		t.Fatal(err)
+	}
+
+	master := newFakeMaster()
+	master.namespace = nfdNamespace
+	master.nfdController = &nfdController{
+		namespace:     nfdNamespace,
+		featureLister: nfdlisters.NewNodeFeatureLister(indexer),
+	}
+
+	merged, err := master.getAndMergeNodeFeatures(nodeName)
+	assert.NoError(t, err)
+	// DisableAutoPrefix is process-wide and another test leaves it enabled,
+	// so the label key depends on test order.
+	assert.Equal(t, map[string]string{
+		featureLabelKey("trusted"): "from-worker",
+	}, merged.Spec.Labels)
+	assert.Equal(t, map[string]string{"nodename": "worker-1"}, merged.Spec.Features.Attributes["system.name"].Elements)
+	_, injectedFeatures := merged.Spec.Features.Attributes["kernel.config"]
+	assert.False(t, injectedFeatures, "features from a NodeFeature outside the operand namespace must not be merged")
+	_, injectedLabel := merged.Spec.Labels[featureLabelKey("injected")]
+	assert.False(t, injectedLabel, "labels from a NodeFeature outside the operand namespace must not be merged")
+}
+
+// featureLabelKey returns the label key getAndMergeNodeFeatures produces for
+// name, including the feature namespace prefix unless DisableAutoPrefix is on.
+func featureLabelKey(name string) string {
+	if features.NFDFeatureGate.Enabled(features.DisableAutoPrefix) {
+		return name
+	}
+	return nfdv1alpha1.FeatureLabelNs + "/" + name
+}
+
+func nodeFeature(namespace, name, nodeName string, labels map[string]string, feature, key, value string) *nfdv1alpha1.NodeFeature {
+	return &nfdv1alpha1.NodeFeature{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels: map[string]string{
+				nfdv1alpha1.NodeFeatureObjNodeNameLabel: nodeName,
+			},
+		},
+		Spec: nfdv1alpha1.NodeFeatureSpec{
+			Labels: labels,
+			Features: nfdv1alpha1.Features{
+				Attributes: map[string]nfdv1alpha1.AttributeFeatureSet{
+					feature: {Elements: map[string]string{key: value}},
+				},
+			},
+		},
 	}
 }

@@ -305,11 +305,19 @@ nfd-master on the deployed Custom Resources in the cluster.
 
 ### restrictions.nodeFeatureNamespaceSelector
 
-The `nodeFeatureNamespaceSelector` option specifies the NodeFeatures namespaces
-to watch, which can be selected by using `metav1.LabelSelector` as a type for
-this option. An empty value selects all namespaces to be watched.
+The `nodeFeatureNamespaceSelector` option selects which namespaces nfd-master
+trusts for NodeFeature objects, using a `metav1.LabelSelector`.
 
-Default: *empty*
+When this option is empty, nfd-master trusts only NodeFeature objects in the
+namespace it is running in (the objects created by nfd-worker). NodeFeature
+objects created in any other namespace are ignored.
+
+When this option is set, it replaces that default. Only namespaces that match
+the selector are trusted. The NFD namespace is not added automatically. Include
+it in the selector if NodeFeature objects created by nfd-worker should still be
+used.
+
+Default: *empty* (own namespace only)
 
 Example:
 
